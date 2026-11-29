@@ -1,13 +1,13 @@
 ---
-import { fetchOgp } from "../lib/fetchOgp";
+import { getLinkCardData } from "../lib/linkCard";
 
 type Props = {
 	url: string;
 };
 
 const { url } = Astro.props;
-// ビルド時にリンク先の OGP 情報を取得して静的なカードとして出力する
-const ogpData = await fetchOgp(url);
+// ビルド時にリンク先の情報を用意して静的なカードとして出力する
+const ogpData = await getLinkCardData(url);
 ---
 
 <a href={url} target="_blank" rel="noreferrer" class="link-card">
