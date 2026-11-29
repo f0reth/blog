@@ -178,6 +178,25 @@ describe("/about", () => {
 describe("/blog/[slug]", async () => {
 	const paths = await getArticlePaths();
 	const posts = nonEmpty(await getPosts());
+	// 記事ページの表示の分岐 (更新日・目次・前後の記事のあり/なし) を網羅する記事だけを描画する。
+	// 全記事に共通する検証は build.test.ts と content.test.ts で行う
+	const samples = paths
+		.map((path, i) => [path.params.slug, path, i] as const)
+		.filter(
+			([slug, , i]) =>
+				i === 0 || // 最新の記事 (次の記事がない)
+				i === paths.length - 1 || // 最古の記事 (前の記事がない)
+				slug === "20250502-go-terminal-width-height", // 前後の記事があり、目次がない記事
+		);
+	// .mdx の変換と Shiki の初期化は最初の render() で行われ、CI では時間がかかる。
+	// テストのタイムアウトにかからないよう、テスト内ではなくテストの収集時に済ませる
+	const hasToc = await Promise.all(
+		samples.map(async ([, { props }]) =>
+			(await render(props.post)).headings.some(({ depth }) =>
+				[2, 3].includes(depth),
+			),
+		),
+	);
 
 	test("公開記事ごとにページを生成する", () => {
 		expect(paths.map((path) => path.params.slug)).toEqual(
@@ -185,118 +204,109 @@ describe("/blog/[slug]", async () => {
 		);
 	});
 
-	// 記事ごとのテストの条件分岐 (更新日・目次のあり/なし) の両側が、実際の記事で検証されるようにする
-	test("前提: 更新日のある記事とない記事、目次のある記事とない記事がそれぞれある", async () => {
-		const modified = paths.map(({ props }) => !!props.post.data.modified);
-		const hasToc = await Promise.all(
-			paths.map(async ({ props }) =>
-				(await render(props.post)).headings.some(({ depth }) =>
-					[2, 3].includes(depth),
-				),
-			),
-		);
+	// 記事の追加や編集で、描画する記事が更新日・目次のあり/なしの片側だけになったら失敗させる
+	test("前提: 描画する記事に、更新日のある記事とない記事、目次のある記事とない記事がそれぞれある", () => {
+		const modified = samples.map(([, { props }]) => !!props.post.data.modified);
 		expect(new Set(modified)).toEqual(new Set([true, false]));
 		expect(new Set(hasToc)).toEqual(new Set([true, false]));
 	});
 
-	describe.each(paths.map((path, i) => [path.params.slug, path, i] as const))(
-		"%s",
-		(slug, path, i) => {
-			const { title, description, published_at, modified, tags } =
-				path.props.post.data;
-			let document: Document;
-			beforeAll(async () => {
-				document = await renderPage(ArticlePage, path);
-			});
+	describe.each(samples)("%s", (slug, path, i) => {
+		const { title, description, published_at, modified, tags } =
+			path.props.post.data;
+		let document: Document;
+		beforeAll(async () => {
+			document = await renderPage(ArticlePage, path);
+		});
 
-			test("記事本文とメタ情報を描画する", () => {
-				expect(document.title).toBe(`${title} - f0reth`);
-				expect(
-					document
-						.querySelector('meta[name="description"]')
-						?.getAttribute("content"),
-				).toBe(description);
-				expect(
-					document
-						.querySelector('meta[property="og:image"]')
-						?.getAttribute("content"),
-				).toBe(`https://f0reth.net/ogps/${slug}.png`);
-				expect(document.querySelector(".post-header h1")?.textContent).toBe(
-					title,
+		test("記事本文とメタ情報を描画する", () => {
+			expect(document.title).toBe(`${title} - f0reth`);
+			expect(
+				document
+					.querySelector('meta[name="description"]')
+					?.getAttribute("content"),
+			).toBe(description);
+			expect(
+				document
+					.querySelector('meta[property="og:image"]')
+					?.getAttribute("content"),
+			).toBe(`https://f0reth.net/ogps/${slug}.png`);
+			expect(document.querySelector(".post-header h1")?.textContent).toBe(
+				title,
+			);
+			expect(document.querySelector(".post-header > p")?.textContent).toBe(
+				description,
+			);
+			expect(
+				document.querySelector("article .markdown")?.textContent?.trim(),
+			).not.toBe("");
+		});
+
+		test("投稿日と、あれば更新日を表示する", () => {
+			const meta = document.querySelector(".post-header .meta");
+
+			expect(meta?.querySelector("time")?.getAttribute("datetime")).toBe(
+				published_at,
+			);
+			expect(meta?.querySelector("time")?.textContent).toBe(
+				formatDate(published_at),
+			);
+			expect(meta?.querySelector("span")?.textContent).toBe(
+				modified ? `（${formatDate(modified)} 更新）` : undefined,
+			);
+		});
+
+		test("タグを表示名付きのタグページへのリンクとして並べる", () => {
+			const links = [...document.querySelectorAll(".post-header .tags a")].map(
+				(a) => ({ href: a.getAttribute("href"), label: a.textContent }),
+			);
+
+			expect(links).toEqual(
+				tags.map((tag) => ({
+					href: `/tags/${tag}`,
+					label: `#${tagLabels[tag]}`,
+				})),
+			);
+		});
+
+		test("前の記事 (1 つ古い記事) と次の記事 (1 つ新しい記事) へリンクし、端の記事では片方だけにする", () => {
+			const links = [...document.querySelectorAll(".post-nav a")].map((a) => ({
+				class: a.className,
+				href: a.getAttribute("href"),
+			}));
+			const older = paths[i + 1];
+			const newer = paths[i - 1];
+
+			expect(links).toEqual([
+				...(older
+					? [{ class: "older", href: `/blog/${older.params.slug}` }]
+					: []),
+				...(newer
+					? [{ class: "newer", href: `/blog/${newer.params.slug}` }]
+					: []),
+			]);
+		});
+
+		test("h2 / h3 の見出しから目次を作ってサイドバーとスマホ用メニューに出し、見出しがなければどちらも出さない", () => {
+			const expected = [
+				...document.querySelectorAll("article .markdown :is(h2, h3)"),
+			].map((heading) => `#${heading.id}`);
+			const targets = (selector: string) =>
+				[...document.querySelectorAll(selector)].map((a) =>
+					a.getAttribute("href"),
 				);
-				expect(document.querySelector(".post-header > p")?.textContent).toBe(
-					description,
-				);
-				expect(
-					document.querySelector("article .markdown")?.textContent?.trim(),
-				).not.toBe("");
-			});
+			const menu = [...document.querySelectorAll(".fm-item .fm-label")].map(
+				(label) => label.textContent,
+			);
 
-			test("投稿日と、あれば更新日を表示する", () => {
-				const meta = document.querySelector(".post-header .meta");
-
-				expect(meta?.querySelector("time")?.getAttribute("datetime")).toBe(
-					published_at,
-				);
-				expect(meta?.querySelector("time")?.textContent).toBe(
-					formatDate(published_at),
-				);
-				expect(meta?.querySelector("span")?.textContent).toBe(
-					modified ? `（${formatDate(modified)} 更新）` : undefined,
-				);
-			});
-
-			test("タグを表示名付きのタグページへのリンクとして並べる", () => {
-				const links = [
-					...document.querySelectorAll(".post-header .tags a"),
-				].map((a) => ({ href: a.getAttribute("href"), label: a.textContent }));
-
-				expect(links).toEqual(
-					tags.map((tag) => ({
-						href: `/tags/${tag}`,
-						label: `#${tagLabels[tag]}`,
-					})),
-				);
-			});
-
-			test("前の記事 (1 つ古い記事) と次の記事 (1 つ新しい記事) へリンクし、端の記事では片方だけにする", () => {
-				const links = [...document.querySelectorAll(".post-nav a")].map(
-					(a) => ({ class: a.className, href: a.getAttribute("href") }),
-				);
-				const older = paths[i + 1];
-				const newer = paths[i - 1];
-
-				expect(links).toEqual([
-					...(older
-						? [{ class: "older", href: `/blog/${older.params.slug}` }]
-						: []),
-					...(newer
-						? [{ class: "newer", href: `/blog/${newer.params.slug}` }]
-						: []),
-				]);
-			});
-
-			test("h2 / h3 の見出しから目次を作ってサイドバーとスマホ用メニューに出し、見出しがなければどちらも出さない", () => {
-				const expected = [
-					...document.querySelectorAll("article .markdown :is(h2, h3)"),
-				].map((heading) => `#${heading.id}`);
-				const targets = (selector: string) =>
-					[...document.querySelectorAll(selector)].map((a) =>
-						a.getAttribute("href"),
-					);
-				const menu = [...document.querySelectorAll(".fm-item .fm-label")].map(
-					(label) => label.textContent,
-				);
-
-				expect(targets(".sidebar .toc-link")).toEqual(expected);
-				expect(targets("[data-view='toc'] .fm-toc-link")).toEqual(expected);
-				if (expected.length) {
-					expect(menu).toEqual(["Home", "Tags", "About", "Contents", "Search"]);
-				} else {
-					expect(document.querySelector(".sidebar")).toBeNull();
-					expect(menu).toEqual(["Home", "Tags", "About", "Search"]);
-				}
-			});
-		},
-	);
+			expect(targets(".sidebar .toc-link")).toEqual(expected);
+			expect(targets("[data-view='toc'] .fm-toc-link")).toEqual(expected);
+			if (expected.length) {
+				expect(menu).toEqual(["Home", "Tags", "About", "Contents", "Search"]);
+			} else {
+				expect(document.querySelector(".sidebar")).toBeNull();
+				expect(menu).toEqual(["Home", "Tags", "About", "Search"]);
+			}
+		});
+	});
 });
